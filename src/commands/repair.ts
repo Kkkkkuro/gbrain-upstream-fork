@@ -101,6 +101,10 @@ export const REPAIR_HELP = `Usage: gbrain repair [<kind>] [--apply] [--source <i
        gbrain repair uncommitted-deletions --source <id> [--after <page-id>] [--include-ambiguous] [--apply --expect <preview-hash> --yes] [--json]
        gbrain repair rows-behind --source <id> [--include-ambiguous] [--apply --expect <preview-hash>] [--json]
        gbrain repair facts-home --source <id> [--apply --expect <preview-hash>] [--json]
+       gbrain repair held-fact-subject --source <id> --entity <slug> --fact-id <id>... --evidence <reference>
+                                      [--apply --expect <preview-hash>]
+       gbrain repair fact-attribution --source <id> --slug <holding-page> --fact-id <id>... --speaker <user|assistant|other>
+                                     --evidence <reference> [--apply --expect <preview-hash>]
        gbrain repair generations --kind <kind> [--mode restore|release-held] (--run <id> | --since <ISO-8601|7d> | --key <owner> | --generation <id> | --held)
                                  [--source <id>] [--apply --expect <preview-hash> --yes] [--json]
        gbrain repair url-clone-fences [--source <id>] [--apply --expect <preview-hash> --yes] [--json]
@@ -616,6 +620,8 @@ export function renderRepairResult(result: RepairResult, opts: { diff: boolean }
 
 export async function runRepairCommand(engine: BrainEngine, args: string[]): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) { console.log(REPAIR_HELP); return; }
+  if (args[0] === 'fact-attribution') return (await import('./repair-fact-attribution.ts')).runFactAttributionRepair(engine, args.slice(1));
+  if (args[0] === 'held-fact-subject') return (await import('./repair-held-fact-subject.ts')).runHeldFactSubjectRepair(engine, args.slice(1));
   const { kind, apply, all, json, noEmbed, includeAmbiguous, includeCrossEntity, source, expect, only, skip, slugs, diff, noLlm, maxUsd, limit: limitText,
     prefer, requests, allDrifted, driftClass, since, held, side, state, provenance, cursor, wholeClass, keep, requestId, olderThan, includeFailures, force, from, close, afterPage,
     generationKind, generationMode, run, key, generation, day, rules, cwdPrefixes, sessions, principal, readers, slugsFile, allowWithoutOwner, propose, out,

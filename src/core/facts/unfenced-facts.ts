@@ -542,7 +542,8 @@ export async function planPageFence(engine: BrainEngine, sourceId: string, slug:
 }
 
 export async function planManagedPage(engine: BrainEngine, authority: MaintenanceAuthority, sourceId: string, entitySlug: string, group: UnfencedFactRow[],
-  move?: { note: string; from_entity?: string; from_slug?: string; drop?: readonly HeldDrop[] }): Promise<ManagedPagePlan> {
+  move?: { note: string; from_entity?: string; from_slug?: string; drop?: readonly HeldDrop[];
+    from_unattributed?: { revision: string; evidence: string } }): Promise<ManagedPagePlan> {
   const planned = await planPageFence(engine, sourceId, entitySlug, group);
   if (!planned) return { kind: 'no_page' };
   const { snapshot, fence } = planned;

@@ -32,7 +32,7 @@ import type { PageSnapshot } from '../page-state/types.ts';
 import type { Page } from '../types.ts';
 import { opError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
-import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, factsFenceSection, fenceCellReadBackProblem, formatFenceDate, parseFactsFenceFor, renderFactsTable, replaceOrInsertFactsFence, strikeFactRowInPage, upsertFactRow } from '../facts-fence.ts';
+import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, factsFenceSection, fenceCellReadBackProblem, formatFenceDate, parseFactsFenceFor, renderFactsTable, replaceOrInsertFactsFence, strikeFactRowInPage, upsertFactRow, type ParsedFact } from '../facts-fence.ts';
 import { serializePageToMarkdown } from '../markdown.ts';
 import { isSegmentedPage, pageBodyOverCeilingError } from '../page-body/page-shape.ts';
 import { materializedPage, segmentedOverCeiling } from '../persistence/segmented-apply.ts';
@@ -286,28 +286,39 @@ export async function prepareFenceRowRetirement(engine: BrainEngine, row: WriteR
   retire: { rowNum: number | readonly number[]; note: string; validUntil: Date | null; forgotten?: boolean; remove?: boolean; drop?: readonly number[] }, signal?: AbortSignal):
   Promise<(CompanionPage & { mutation: PreparedMutation }) | null> {
   const retired = new Set([retire.rowNum].flat()), drop = new Set(retire.drop ?? []);
-  const snapshot = await engine.readPageSnapshot(slug, { sourceId: row.source_id, includeDeleted: true });
-  if (!snapshot || snapshot.page.deleted_at) return null;
-  if (segmentedOverCeiling(snapshot.page)) throw pageBodyOverCeilingError(snapshot.page, `${row.operation} facts fence write`);
-  const base = await materializedPage(engine, snapshot.page);
-  // #6188 / #6385 R12, as the append: the stored fence is normalized first and a residual refuses typed instead of losing the rows it skipped.
-  const target = await normalizeTargetFences(engine, { sourceId: row.source_id, slug, kind: 'facts', page: base });
-  const fenced = { compiled_truth: target.page.compiled_truth, timeline: target.page.timeline ?? '' };
-  const section = (['compiled_truth', 'timeline'] as const).find(key => parseFactsFenceFor(fenced[key], { slug }).facts.some(f => (retired.has(f.rowNum) && f.active) || (drop.has(f.rowNum) && !f.active)));
-  if (!section) return null;
   const until = retire.validUntil ? formatFenceDate(retire.validUntil) : undefined;
-  const parsed = parseFactsFenceFor(fenced[section], { slug });
-  refuseUnparsedRewrite(target.page, slug, row.source_id, () => assertFenceRewritable('facts', parsed));
-  // GST-2492: a forgotten held row is struck as a withdrawal strikes a row (`forgotten: <note>`), so it reads back forgotten;
-  // `remove` takes the rows out (a fact moved into a page not every reader can read leaves nothing on the holding page);
-  // `drop` takes out struck rows (the withdrawn held rows of an entity that leaves the holding page).
-  const rows = parsed.facts.filter(f => !(drop.has(f.rowNum) && !f.active) && (!retire.remove || !retired.has(f.rowNum) || !f.active)).map(f => !retired.has(f.rowNum) || !f.active ? f : retire.forgotten ? withdrawnFact(f, (retire.validUntil ?? new Date()).toISOString().slice(0, 10), retire.note)
-    : { ...f, active: false, context: [retire.note, f.context?.trim()].filter(Boolean).join(' | '), ...(until ? { validUntil: until } : {}) });
-  const content = serializePageToMarkdown({ ...base, ...fenced, [section]: replaceOrInsertFactsFence(fenced[section], renderFactsTable(rows)) }, snapshot.tags);
+  // A withdrawal is struck. A held fact moved to a less visible page is removed from the holding fence.
+  const plan = await planFactsFenceRewrite(engine, row.source_id, slug, `${row.operation} facts fence write`, {
+    matches: f => (retired.has(f.rowNum) && f.active) || (drop.has(f.rowNum) && !f.active),
+    rewrite: facts => facts.filter(f => !(drop.has(f.rowNum) && !f.active) && (!retire.remove || !retired.has(f.rowNum) || !f.active))
+      .map(f => !retired.has(f.rowNum) || !f.active ? f : retire.forgotten ? withdrawnFact(f, (retire.validUntil ?? new Date()).toISOString().slice(0, 10), retire.note)
+        : { ...f, active: false, context: [retire.note, f.context?.trim()].filter(Boolean).join(' | '), ...(until ? { validUntil: until } : {}) }),
+  });
+  if (!plan) return null;
+  const { content, snapshot } = plan;
   const prepared = await preparePageMutation(engine, { ...row, slug, page_id: snapshot.page.id,
     intent: { ...row.intent, content, expected_revision: snapshot.revision, force: false } }, config, undefined, signal, { unprojected: true });
   return { slug, pageId: snapshot.page.id, observedRevision: prepared.observedRevision, mutation: prepared, ...(prepared.file ? { file: prepared.file } : {}),
     ...(prepared.validate ? { validate: (tx: BrainEngine) => prepared.validate!(tx) } : {}), apply: (tx, preimage) => prepared.apply(tx, preimage) };
+}
+
+/** Plan the canonical fence edit through the same bounded body reader as a held-fact move. */
+export async function planFactsFenceRewrite(engine: BrainEngine, sourceId: string, slug: string, site: string,
+  edit: { matches: (fact: ParsedFact) => boolean; rewrite: (facts: ParsedFact[]) => ParsedFact[] }) {
+  const snapshot = await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true });
+  if (!snapshot || snapshot.page.deleted_at) return null;
+  if (segmentedOverCeiling(snapshot.page)) throw pageBodyOverCeilingError(snapshot.page, site);
+  const base = await materializedPage(engine, snapshot.page);
+  // #6188 / #6385 R12, as the append: the stored fence is normalized first and a residual refuses typed instead of losing the rows it skipped.
+  const target = await normalizeTargetFences(engine, { sourceId, slug, kind: 'facts', page: base });
+  const fenced = { compiled_truth: target.page.compiled_truth, timeline: target.page.timeline ?? '' };
+  const section = (['compiled_truth', 'timeline'] as const).find(key => parseFactsFenceFor(fenced[key], { slug }).facts.some(edit.matches));
+  if (!section) return null;
+  const parsed = parseFactsFenceFor(fenced[section], { slug });
+  refuseUnparsedRewrite(target.page, slug, sourceId, () => assertFenceRewritable('facts', parsed));
+  const rows = edit.rewrite(parsed.facts);
+  const content = serializePageToMarkdown({ ...base, ...fenced, [section]: replaceOrInsertFactsFence(fenced[section], renderFactsTable(rows)) }, snapshot.tags);
+  return { snapshot, content };
 }
 
 

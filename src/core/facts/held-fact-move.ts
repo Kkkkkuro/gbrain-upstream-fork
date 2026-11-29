@@ -157,6 +157,13 @@ export interface HeldMoveGroup {
   struck: HeldDrop[];
 }
 
+/** Whether the live destination can be named in the shared holding page. */
+export async function heldDestinationVisible(engine: BrainEngine, sourceId: string, slug: string): Promise<boolean> {
+  const [page] = await engine.executeRaw<{ visible: boolean }>(
+    `SELECT ${privatePagesFilterFragment('p')} AS visible FROM pages p WHERE p.source_id=$1 AND p.slug=$2 AND p.deleted_at IS NULL`, [sourceId, slug]);
+  return page?.visible === true;
+}
+
 /**
  * GST-2492: the held-fact move's plan, read-only, the one enumeration the move and the rule preview share: every held row
  * and every struck held row on every holding page, grouped by page and entity in the order the move runs them. `home`
@@ -191,9 +198,9 @@ export async function planHeldMoves(engine: BrainEngine, sourceId: string, opts:
     }
     // A fact moved into a page not every reader of the source can read, or off a folder's holding page, leaves the
     // holding page with no trace of where it went.
-    const [page] = dest.kind === 'page' && from === UNATTRIBUTED_MEMORY_SLUG && !opts.hidden?.(dest.slug) ? await engine.executeRaw<{ visible: boolean }>(
-      `SELECT ${privatePagesFilterFragment('p')} AS visible FROM pages p WHERE p.source_id=$1 AND p.slug=$2 AND p.deleted_at IS NULL`, [sourceId, dest.slug]) : [];
-    const note = page?.visible === true ? `moved to ${dest.slug}` : 'moved';
+    const visible = dest.kind === 'page' && from === UNATTRIBUTED_MEMORY_SLUG && !opts.hidden?.(dest.slug)
+      && await heldDestinationVisible(engine, sourceId, dest.slug);
+    const note = visible ? `moved to ${dest.slug}` : 'moved';
     if (group.length) plan.groups.push({ slug: dest.slug, kind: dest.kind, from, key, group, note, struck: note === 'moved' ? withdrawn : [] });
     else if (note === 'moved') plan.groups.push({ slug: from, kind: 'drop', from, key, group, note, struck: withdrawn });
   }

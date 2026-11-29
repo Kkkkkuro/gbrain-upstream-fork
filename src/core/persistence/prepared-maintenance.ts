@@ -62,7 +62,7 @@ function receiptFix(row: Pick<WriteRequest, 'request_id'>): Action {
     { argv: ['gbrain', 'write-request', '--', row.request_id] });
 }
 
-function maintenanceRequestId(value: unknown): string {
+export function maintenanceRequestId(value: unknown): string {
   const key = digest(value);
   return `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(13, 16)}-a${key.slice(17, 20)}-${key.slice(20, 32)}`;
 }
@@ -530,13 +530,17 @@ export type FactFenceAdoptionPlan =
  * every cycle, so the page waits a day or a planner change.
  */
 export async function planFactFenceAdoption(engine: BrainEngine, authority: MaintenanceAuthority, slug: string,
-  options: { content: string; expectedRevision: string; assignments: Array<{ id: number; row_num: number }>; move?: { note: string; from_entity?: string; from_slug?: string; drop?: readonly HeldDrop[] } }): Promise<FactFenceAdoptionPlan> {
+  options: { content: string; expectedRevision: string; assignments: Array<{ id: number; row_num: number }>; move?: {
+    note: string; from_entity?: string; from_slug?: string; drop?: readonly HeldDrop[];
+    from_unattributed?: { revision: string; evidence: string };
+  } }): Promise<FactFenceAdoptionPlan> {
   const current = await readFacts(engine, authority.writer.sourceId, options.assignments.map(a => a.id));
   const facts: FactFenceAssignment[] = options.assignments.map(a => ({ ...a, hash: pinnedFactHash(current.find(f => f.id === a.id)?.value) }));
   const intent = { kind: options.move ? HELD_FACT_MOVE : 'managed_maintenance_adopt_fact_fence', expected_revision: options.expectedRevision,
     source_incarnation: authority.writer.sourceIncarnation, content: options.content, facts, planner: FACT_FENCE_PLANNER,
     ...(options.move ? { note: options.move.note, ...(options.move.from_entity ? { from_entity: options.move.from_entity } : {}),
-      ...(options.move.from_slug ? { from_slug: options.move.from_slug } : {}), ...(options.move.drop?.length ? { drop: options.move.drop } : {}) } : {}) };
+      ...(options.move.from_slug ? { from_slug: options.move.from_slug } : {}), ...(options.move.drop?.length ? { drop: options.move.drop } : {}),
+      ...(options.move.from_unattributed ? { from_unattributed: options.move.from_unattributed } : {}) } : {}) };
   for (let attempt = 0; ; attempt++) {
     const requestId = maintenanceRequestId({ authority: authority.writer, slug, intent, ...(attempt ? { attempt } : {}) });
     const prior = await getWriteRequest(engine, authority.writer.principal, requestId);
@@ -624,12 +628,26 @@ async function prepareFactFenceAdoption(unbounded: BrainEngine, row: WriteReques
   const holdingAdoption = isHoldingSlug(row.slug);
   // A held row keyed by a bare name (`from_entity`) moves to the page that name resolved to, and is re-keyed to it.
   const fromEntity = held && typeof p.from_entity === 'string' ? p.from_entity : null;
+  const explicit = p.from_unattributed as { revision?: string; evidence?: string } | undefined;
+  const fromUnattributed = held && !holdingAdoption && fromSlug === UNATTRIBUTED_MEMORY_SLUG && explicit !== undefined;
+  if (fromUnattributed && (!explicit?.revision || !explicit.evidence || p.note !== `moved to ${row.slug}`)) {
+    throw opError('invalid_params', 'An exact holding move requires the source revision, evidence and a destination that keeps the origin history.',
+      'Rebuild the explicit relink preview with a verified target and evidence.');
+  }
   const ownsRow = (value: Record<string, unknown>, rowNum: number) => holdingAdoption
     ? (fence.get(rowNum)?.entity ?? null) === (value.entity_slug === row.slug ? null : value.entity_slug ?? null)
-    : value.entity_slug === (fromEntity ?? row.slug);
+    : fromUnattributed
+      ? value.entity_slug === null && (value.attributed_to === null || value.attributed_to === 'user')
+      : value.entity_slug === (fromEntity ?? row.slug);
   // `lock` is the publication transaction's re-check: the claim's clock stamps only the preparation's reads.
   const check = async (db: BrainEngine, lock: boolean) => {
     if (!lock) enterClaimStep(clock, 'adoption_read_facts', undefined, 'db');
+    if (fromUnattributed) {
+      const { heldDestinationVisible } = await import('../facts/held-fact-move.ts');
+      if (!await heldDestinationVisible(db, row.source_id, row.slug)) {
+        throw opError('revision_conflict', 'The verified destination changed visibility.', 'Preview the explicit relink again.');
+      }
+    }
     const current = await readFacts(db, row.source_id, facts.map(f => f.id), lock);
     for (const assignment of facts) {
       const fact = current.find(f => f.id === assignment.id);
@@ -661,12 +679,17 @@ async function prepareFactFenceAdoption(unbounded: BrainEngine, row: WriteReques
   const prepared = await preparePageMutation(unbounded, pageRow, config, undefined, undefined, { clock });
   const holding = held ? await prepareFenceRowRetirement(unbounded, pageRow, config, fromSlug, { note: String(p.note), remove: p.note === 'moved',
     rowNum: (await readFacts(engine, row.source_id, facts.map(f => f.id))).map(f => Number(f.value.row_num)), validUntil: null, drop: drop.map(d => d.row_num) }) : null;
+  if (fromUnattributed && holding?.observedRevision !== explicit?.revision) {
+    throw opError('revision_conflict', 'The original holding page changed before the verified move.',
+      'Preview the explicit relink again using the current holding and destination revisions.');
+  }
   // GST-2492 (A2): a row removed from its holding page (it moved where not every reader of that page can read) leaves the
   // page's saved versions too, in this transaction; the receipt records which rows, how many versions and where they went.
   const afterEffects = held && p.note === 'moved'
     ? scrubbing(facts.map(f => ({ entity: holdingAdoption ? fence.get(f.row_num)!.entity ?? '' : fromEntity ?? row.slug, claim: fence.get(f.row_num)!.claim })), prepared.afterEffects)
     : prepared.afterEffects;
-  return { ...prepared, ...(afterEffects ? { afterEffects } : {}), ...(holding ? { companions: [holding] } : {}), validate: async tx => { await prepared.validate?.(tx); await check(tx, true); }, apply: async tx => {
+  return { ...prepared, ...(fromUnattributed ? { deferEmbedding: true } : {}), ...(afterEffects ? { afterEffects } : {}),
+    ...(holding ? { companions: [holding] } : {}), validate: async tx => { await prepared.validate?.(tx); await check(tx, true); }, apply: async tx => {
     // Runs ahead of the page import and its canonical projection, so the
     // projection's expiry pass and insertFacts see the adopted positions.
     // The fence cell's parsed text is written back with the row number: the
@@ -729,6 +752,7 @@ async function prepareMaintenanceKind(engine: BrainEngine, row: WriteRequest, co
   if (row.intent?.kind === 'managed_maintenance_expire_purged_page_facts') return (await import('../repair/purged-page-facts.ts')).preparePurgedPageFactsExpiry(engine, row);
   if (row.intent?.kind === 'managed_maintenance_expire_captured_facts') return (await import('../repair/captured-facts.ts')).prepareCapturedFactsExpiry(engine, row);
   if (row.intent?.kind === 'managed_maintenance_agent_session_facts') return (await import('../repair/agent-session-facts.ts')).prepareAgentSessionFactsWrite(engine, row);
+  if (row.intent?.kind === 'managed_maintenance_holding_fact_attribution') return (await import('../repair/holding-fact-attribution.ts')).prepareHoldingFactAttribution(engine, row, config);
   if (row.intent?.kind === 'managed_maintenance_restore_redacted_facts') return (await import('../repair/redacted-facts.ts')).prepareRedactedFactsRestore(engine, row);
   if (row.intent?.kind === 'managed_maintenance_tighten_fact_visibility') return (await import('../repair/visibility.ts')).prepareFactVisibilityTighten(engine, row);
   if (row.intent?.kind === 'managed_maintenance_open_fact_visibility') return (await import('../repair/open-facts.ts')).prepareOpenFactsIntent(engine, row);
