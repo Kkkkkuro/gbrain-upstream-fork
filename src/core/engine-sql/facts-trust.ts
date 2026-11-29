@@ -4,7 +4,8 @@
  * the engine's own `executeRaw`; only its home moved. The facts read-policy builders the search pool shares with its
  * remaining raw reads (`poolWhere`, `FactPoolScope`, `FactPoolFilters`) live here too: search/fact-relevance.ts renders them.
  */
-import type { TrustTier } from '../trust/tier.ts';
+import type { BrainEngine } from '../engine.ts';
+import type { TrustTier, WriteTrust } from '../trust/tier.ts';
 import { TRUST_TIER_RANK, trustRankSql } from '../trust/tier.ts';
 import { AUDIT_ROW_SOURCES } from '../facts/audit-sources.ts';
 import { claimBucketSql } from '../facts/typed-claim.ts';
@@ -903,4 +904,40 @@ export async function listBeliefStreamSlugs(raw: EngineRawRead, table: 'facts' |
       : 'SELECT slug FROM pages WHERE id = ANY($1::int[])';
   const rows = await raw<{ slug: string | null }>(sql, [[...ids]]);
   return rows.map(r => r.slug ?? null);
+}
+
+type OriginRepairTransaction = Pick<BrainEngine, 'executeRaw'>;
+interface MovedFactOriginSnapshot {
+  fact: string;
+  source: string;
+  visibility: string;
+  row_num: number | null;
+  source_markdown_slug: string | null;
+  entity_slug: string | null;
+  expired_at: Date | null;
+  superseded_by: number | null;
+  write_origin: unknown;
+  write_request_id: string | null;
+  last_write_request_id: string | null;
+  write_principal_kind: string | null;
+  write_principal_id: string | null;
+}
+
+/** This repair reads the original attribution while the fact can still be locked for publication. */
+export async function readMovedFactOrigin(exec: OriginRepairTransaction, sourceId: string, factId: number, lock: boolean): Promise<MovedFactOriginSnapshot | null> {
+  const { text, params } = renderFragment(sqlFragment`
+    SELECT f.fact,f.source,f.visibility,f.row_num,f.source_markdown_slug,f.entity_slug,f.expired_at,f.superseded_by,
+      f.write_origin,f.write_request_id,f.last_write_request_id,f.write_principal_kind,f.write_principal_id
+    FROM facts f WHERE f.source_id=${sourceId} AND f.id=${factId}${lock ? sqlFragment` FOR UPDATE` : sqlFragment``}`);
+  const [row] = await exec.executeRaw<MovedFactOriginSnapshot>(text, params);
+  return row ?? null;
+}
+
+/** Restore only the missing origin of the row whose last write was the verified move. */
+export async function restoreMovedFactOrigin(exec: OriginRepairTransaction, sourceId: string, factId: number, moveId: string, origin: NonNullable<WriteTrust['origin']>): Promise<boolean> {
+  const rows = await exec.executeRaw<{ id: number }>(
+    `UPDATE facts SET write_origin=$4::text::jsonb WHERE source_id=$1 AND id=$2
+     AND last_write_request_id=$3::uuid AND write_origin IS NULL RETURNING id`,
+    [sourceId, factId, moveId, JSON.stringify(origin)]);
+  return rows.length === 1;
 }

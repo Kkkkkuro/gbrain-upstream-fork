@@ -30,10 +30,11 @@ for (const backend of testBackends()) test(`${backend}: an exact held move prese
     });
     await settleManagedGitEffects(engine);
     const beforeHolding = await engine.readPageSnapshot(holding, { sourceId: 'default' });
-    const read = () => engine.executeRaw<UnfencedFactRow & { source_markdown_slug: string; row_num: number; expired_at: null; trust_tier: string; created_at: Date }>(
+    const read = () => engine.executeRaw<UnfencedFactRow & { source_markdown_slug: string; row_num: number; expired_at: null; trust_tier: string; write_origin: unknown; created_at: Date }>(
       `SELECT f.*,true AS page_exists FROM facts f WHERE source_id='default' AND fact=$1`, [claim]);
     const [before] = await read();
     expect(before).toMatchObject({ entity_slug: null, source_markdown_slug: holding, visibility: 'private' });
+    expect(before?.write_origin).not.toBeNull();
     const authority = (await maintenancePreflight(engine, 'default'))!;
     const selection = { sourceId: 'default', entity: target, ids: [Number(saved.id)], evidence: 'Synthetic source revision 3' };
     const plan = await previewHoldingFactSubject(engine, selection);
@@ -54,6 +55,7 @@ for (const backend of testBackends()) test(`${backend}: an exact held move prese
     expect(active[0]).toMatchObject({
       id: before?.id, source_markdown_slug: target, entity_slug: target, visibility: before?.visibility, trust_tier: before?.trust_tier,
       source: before?.source, created_at: before?.created_at, valid_from: before?.valid_from, expired_at: null,
+      write_origin: before?.write_origin,
     });
     const final = parseFactsFenceFor(readFileSync(join(root, target + '.md'), 'utf8'), { slug: target });
     expect(final.facts[0]).toMatchObject({ claim, active: true, visibility: 'private' });

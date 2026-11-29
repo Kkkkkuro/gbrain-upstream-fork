@@ -102,6 +102,7 @@ export const REPAIR_HELP = `Usage: gbrain repair [<kind>] [--apply] [--source <i
        gbrain repair rows-behind --source <id> [--include-ambiguous] [--apply --expect <preview-hash>] [--json]
        gbrain repair facts-home --source <id> [--apply --expect <preview-hash>] [--json]
        gbrain repair held-fact-subject --source <id> --entity <slug> --fact-id <id>... --evidence <reference>
+       gbrain repair held-fact-subject --source <id> --entity <slug> --fact-id <id> --restore-origin
                                       [--apply --expect <preview-hash>]
        gbrain repair fact-attribution --source <id> --slug <holding-page> --fact-id <id>... --speaker <user|assistant|other>
                                      --evidence <reference> [--apply --expect <preview-hash>]
